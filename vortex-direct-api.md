@@ -1,7 +1,7 @@
 # Vortex Direct API — Public Specification
 
-**Version**: `1.1.0`
-**Last updated**: 2026-06-07
+**Version**: `1.2.0`
+**Last updated**: 2026-07-13
 **Audience**: backend engineering teams on the operator/wallet side integrating with the Vortex Direct API.
 **Changelog**: see [`CHANGELOG.md`](./CHANGELOG.md) for version history.
 
@@ -58,28 +58,54 @@ Key concepts:
 
 - **Mutual HMAC**: every request (in both directions) carries an `X-REQUEST-SIGN` header with `hex(HMAC-SHA256(rawBody, shared_secret))`. Responses are also signed. See Section 2.
 - **Dual UUID**: `request_uuid` is the per-HTTP-attempt correlation id (regenerated on retry); `transaction_uuid` is the per-money-movement idempotency key (sticky across retries). See Section 5.
-- **Decimal-string amounts**: all wire amounts are JSON strings with explicit decimal point in major units, e.g. `"100.00"` (USD/EUR), `"100"` (JPY), `"1.500"` (BHD). The number of fractional digits is **fixed by the currency's ISO-4217 minor-unit exponent** — see "Currency precision" below. The receiver maps to internal minor units via that exponent.
+- **Decimal-string amounts**: all wire amounts are JSON strings with explicit decimal point in major units, e.g. `"100.00"` (USD/EUR), `"100"` (JPY), `"1.500"` (BHD), `"1.50"` (uBTC). The number of fractional digits is **fixed by the currency code** (ISO-4217 exponent for fiat, crypto/denomination precision otherwise) — see "Currency precision" below. The receiver maps to internal minor units via that exponent.
 - **Retry taxonomy**: every error response carries `meta.retry_class ∈ {KNOWN_ERROR, UNKNOWN_ERROR, TIMEOUT}` driving the caller's retry decision.
 - **One handler, two modes**: the single `/v2/provider.Round/Transaction` endpoint accepts EXACTLY ONE of `{bet}` (debit only) or `{win}` (credit only) per call. The partner implements one handler that branches on which field is present. Atomic `{bet, win}` is **not supported** — bet and win MUST arrive as separate HTTP calls, linked by `win.reference_transaction_uuid === bet.transaction_uuid`.
 
 ### Currency precision (MUST read — money-corruption risk)
 
-Every wire amount (`bet.amount`, `win.amount`, `balance`) is a decimal string whose **fraction length is exactly the ISO-4217 minor-unit exponent of `currency`**. The partner MUST decode/encode using the same exponent. Decoding with the wrong exponent silently mis-scales money by 10×/100× and is the single highest-severity integration bug after idempotency.
+Every wire amount (`bet.amount`, `win.amount`, `balance`) is a decimal string whose **fraction length is fixed by the `currency` code**: the ISO-4217 minor-unit exponent for fiat, the crypto wire precision below for base crypto coins, or the denomination precision (next subsection) for denominated crypto codes. The partner MUST decode/encode using the same exponent. Decoding with the wrong exponent silently mis-scales money by 10×/100× and is the single highest-severity integration bug after idempotency.
 
-| ISO-4217 minor units | Fraction digits | Wire example | Examples (non-exhaustive) |
+| Minor units | Fraction digits | Wire example | Examples (non-exhaustive) |
 |---|---|---|---|
 | 0 | none (`"100"`) | `"1500"` | JPY, KRW, VND, CLP, ISK, UGX, PYG, XOF, XAF, RWF, BIF, DJF, GNF, KMF, MGA*, VUV, XPF |
 | 2 (default) | `"100.00"` | `"1500.00"` | USD, EUR, GBP, BRL, INR, CNY, TRY, PLN, ZAR, MXN, and the large majority of currencies |
 | 3 | `"100.000"` | `"1500.000"` | BHD, IQD, JOD, KWD, OMR, TND, LYD |
+| 8 (crypto) | `"0.00000150"` | `"1.50000000"` | BTC, ETH, LTC, BCH, DOGE, SOL — **aggregator wire precision**, NOT chain-native (ETH is never wei on this wire) |
+| 7 / 6 (crypto) | per code | `"1500.0000000"` | XLM (7); XRP, ADA, TRX, USDT, USDC (6) |
 
 \* MGA/MRU are technically base-5 minor units; treat as exponent 2 on the wire.
 
+The crypto set above is the currently supported base-coin list; the exact codes enabled for your integration are confirmed by your Vortex integration manager.
+
 **Hard rules:**
 
-1. **Use the ISO-4217 table as the source of truth**, not a hardcoded short list. A partner wallet that knows only the common 2-decimal currencies and falls back to "2" for everything will under-credit every 3-decimal player by 10× and over-/under-scale every 0-decimal player by 100×. Maintain the full ISO-4217 minor-unit map (it is small and stable — the official list rarely changes).
+1. **Use the ISO-4217 table (plus the crypto rows above) as the source of truth**, not a hardcoded short list. A partner wallet that knows only the common 2-decimal currencies and falls back to "2" for everything will under-credit every 3-decimal player by 10× and over-/under-scale every 0-decimal player by 100× — and every 8-decimal crypto player by 10⁶. Maintain the full ISO-4217 minor-unit map plus the crypto precision rows for the codes enabled on your integration.
 2. **A currency you do not have a precision for MUST be hard-rejected** with `CURRENCY_NOT_ALLOWED` (Section 4), never silently defaulted to 2. Silent default is money corruption; an explicit reject is a safe, observable failure. Vortex applies this rule symmetrically — an unknown `currency` is rejected with `CURRENCY_NOT_ALLOWED` before any amount is parsed.
 3. **Round-trip identity**: `decode(encode(minorUnits, currency), currency) === minorUnits` for every currency you accept. Test this per currency before going live.
 4. Vortex emits canonical form: fraction padded to exactly the currency's exponent (`"100.00"`, never `"100"` for USD; `"100"`, never `"100.0"` for JPY). Partners SHOULD emit canonical form too. Vortex accepts any `^[0-9]+(\.[0-9]+)?$` form on input, but fraction digits **beyond** the currency's exponent are **truncated toward zero (NOT rounded)** — e.g. `"1.999"` for EUR is read as `1.99`, not `2.00`. Emitting canonical form avoids both the truncation-vs-rounding ambiguity and HMAC-byte mismatches.
+
+### Denominated crypto currencies (uBTC, mBTC, mETH, …)
+
+Vortex supports operator-denominated crypto units: a metric prefix (`u` = micro, 10⁻⁶; `m` = milli, 10⁻³) on a supported base coin, written in canonical casing `uBTC` / `mBTC` / `mETH`. Activation is **per partner, by configuration**: the denomination is added to your currency allowlist by the Vortex integration manager — no code change or redeploy on the Vortex side. Until it is on your allowlist, a denominated `currency` is rejected with `CURRENCY_NOT_ALLOWED`.
+
+**Precision.** A denomination's fraction length = the base coin's 8-digit precision minus the prefix exponent:
+
+| Code | Meaning | Fraction digits | Wire example | Minor unit equivalence |
+|---|---|---|---|---|
+| `uBTC` | 10⁻⁶ BTC | 2 | `"150.25"` | `0.01 uBTC = 1 satoshi` |
+| `mBTC` | 10⁻³ BTC | 5 | `"1.00000"` | `0.00001 mBTC = 1 satoshi` |
+| `mETH` | 10⁻³ ETH | 5 | `"2.50000"` | `0.00001 mETH = 10⁻⁸ ETH` |
+
+Other prefixed codes of supported base coins follow the same rule; agree the exact set with your integration manager.
+
+**Hard rules:**
+
+1. **One denomination per base coin.** Your allowlist may contain a base coin and at most ONE of its denominations (e.g. `[BTC, uBTC]` is legal; `[uBTC, mBTC]` is not — launches are rejected as unresolvable). All Vortex→partner money traffic for that base is spoken in the allowlisted denomination.
+2. **Launch vs wire.** The launch `currency` may be either the base (`BTC`) or the allowlisted denomination (`uBTC`); the launch `balance` is decoded at the precision of the currency **as sent in that launch**. Subsequent `/Round/Transaction`, `/Round/Rollback`, `/Player/Balance` traffic always carries the allowlisted denomination in `currency`, with amounts and balances at the denomination's precision.
+3. **`Round/Details` parity.** `POST /v2/operator.Round/Details` renders `amount` values in the same denomination as the money wire — the numbers match your ledger 1:1.
+4. **Player-facing display.** The in-game client displays balances in the base coin's global display unit (for BTC this is *bits*, which equals uBTC). If your lobby advertises a different unit (e.g. mBTC), the in-game display unit will differ from your lobby label by a power of 10 while all money movements remain exact. Flag this to your UX team before go-live.
+5. All rules from "Currency precision" above apply unchanged — including hard-reject of codes you have no precision for, and round-trip identity testing per accepted code.
 
 ---
 
@@ -194,7 +220,7 @@ Request:
 }
 ```
 
-Required: `request_uuid`, `partner_id`, `game_id`, `currency`, `token`, `account_id`, `balance` (decimal string, in major units per ISO-4217 precision — `"1500.00"` for EUR, `"1500"` for JPY). Optional: `username`, `locale`, `platform`, `exit_url`, `deposit_url`.
+Required: `request_uuid`, `partner_id`, `game_id`, `currency`, `token`, `account_id`, `balance` (decimal string, in major units at the launch currency's precision per Section 1 "Currency precision" — `"1500.00"` for EUR, `"1500"` for JPY, `"1.50000000"` for BTC). Optional: `username`, `locale`, `platform`, `exit_url`, `deposit_url`.
 
 Success response:
 ```json
@@ -306,6 +332,8 @@ Common envelope (sent on every call):
 ```
 
 > **Why `token`, `account_id` AND `session_id` (and `currency`) on every call?** `token` is the **primary auth credential** (as of v1.1.0) — the partner authenticates it and binds it to `session_id` on first contact; `session_id` is the technical correlation id for the active session; `account_id` is the player on the partner side; `currency` is the active account currency. They are sent together so the partner can authenticate the `token` AND cross-check that the `session_id`/`account_id`/`currency` match its records — defense-in-depth against a stolen/replayed session being misused on the wrong account, or a money-movement arriving in the wrong currency. The partner SHOULD reject a request whose `token` is invalid (`INVALID_TOKEN` / `EXPIRED_TOKEN`) or whose `(session_id, account_id, currency)` triple does not match its records (`SESSION_NOT_FOUND` / `USER_NOT_FOUND` / `CURRENCY_NOT_ALLOWED` as appropriate).
+>
+> **Currency cross-check with denominated crypto**: when a denomination is configured for your integration (see Section 1 → "Denominated crypto currencies"), money-op traffic always carries the **configured denomination** (`uBTC`) — including for sessions whose launch used the base coin (`BTC`). The currency cross-check MUST therefore accept the configured denomination of the launch currency's base as a match; rejecting `uBTC` against a `BTC`-launched session breaks the legal mixed case described in that section. For integrations without a configured denomination, the strict equality check applies unchanged.
 
 **Bet** (debit only — round start, `finished: false`):
 ```json
@@ -408,6 +436,8 @@ When the partner receives a `/Round/Transaction` or `/Round/Rollback` request wh
 
 This is the standard idempotency contract: same `transaction_uuid` → same response, regardless of network retries.
 
+**Dedup MUST be keyed on `transaction_uuid` alone** — never on a composite of the uuid plus body fields. A legitimate retry can carry a different `request_uuid` (always) and, in rare re-configuration windows (e.g. a currency denomination enabled between attempts — Section 1), a different but value-identical amount/currency representation. Body-pinned dedup would misclassify such a retry as a new transaction (double-processing) or reject it (stranded payout); uuid-keyed dedup returns the original result and is always correct.
+
 > **Do NOT respond with `DUPLICATE_TRANSACTION` (HTTP 409) for a retried `transaction_uuid`.** The wire-level error envelope (`ErrorResponse`) does not carry ledger identifiers, so a 409 cannot convey the original result. Vortex treats `DUPLICATE_TRANSACTION` as **terminal**: a 409 on a legitimate retry strands a real player payout — Vortex cannot auto-recover it. This is why the dedup record MUST retain the **original response body** (see "Idempotency window" → durability requirement), not merely an "already-seen" flag.
 
 ### Considered-successful on idempotent replay
@@ -441,7 +471,7 @@ TransactionEnvelope:
   account_id:     string   [required] // player on partner side
   session_id:     string   [required] // technical session correlation id
   token:          string   [required] // auth credential (source of truth as of v1.1.0); always sent by Vortex and non-empty for every real-money operation; partner authenticates it and binds token→session_id
-  currency:       string   [required] // ISO-4217 3-letter code (e.g. "EUR", "USD", "JPY", "BHD")
+  currency:       string   [required] // currency code as configured for the integration: ISO-4217 ("EUR", "JPY"), base crypto ("BTC"), or a denominated crypto code ("uBTC") — see Section 1
   game_id:        string   [required] // game identifier (e.g. "cricket_crash")
   round_id:       string   [required] // round identifier on Vortex side
   finished:       boolean  [required] // true when this call closes the round
@@ -476,7 +506,7 @@ RollbackEnvelope:
   account_id:                 string  [required]
   session_id:                 string  [required] // technical session correlation id
   token:                      string  [required] // auth credential (source of truth as of v1.1.0); always sent by Vortex, non-empty for every real-money operation
-  currency:                   string  [required] // ISO-4217 3-letter code
+  currency:                   string  [required] // configured currency code (ISO-4217 / crypto / denominated — see Section 1)
   game_id:                    string  [required]
   round_id:                   string  [required]
   transaction_uuid:           string  [required] // idempotency key for the rollback itself
@@ -492,7 +522,7 @@ BalanceEnvelope:
   account_id:   string  [required]
   session_id:   string  [required] // technical session correlation id
   token:        string  [required] // auth credential (source of truth as of v1.1.0); always sent by Vortex, non-empty for every real-money operation
-  currency:     string  [required] // ISO-4217 3-letter code
+  currency:     string  [required] // configured currency code (ISO-4217 / crypto / denominated — see Section 1)
 ```
 
 ### `TransactionResponse` (success response for `/Round/Transaction` and `/Round/Rollback`)

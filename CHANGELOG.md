@@ -12,6 +12,22 @@ The spec follows [Semantic Versioning](https://semver.org/):
 
 ---
 
+## v1.2.0 — 2026-07-13
+
+Backwards-compatible MINOR release: denominated crypto currencies.
+
+### Currency
+
+- **Denominated crypto currency codes** (`uBTC`, `mBTC`, `mETH`, …) are now supported as per-integration configuration — see Section 1 → "Denominated crypto currencies". Activation is by allowlist; integrations without a configured denomination are unaffected. Canonical wire casing is ASCII (`uBTC` — lowercase metric prefix `u`/`m`, NOT the µ sign).
+- **Currency precision section extended with crypto rows**: base coins at 8 fraction digits (BTC, ETH, LTC, BCH, DOGE, SOL — aggregator wire precision, not chain-native), XLM 7, XRP/ADA/TRX/USDT/USDC 6. Field-schema `currency` comments updated accordingly (no longer ISO-4217-only).
+- **Currency cross-check clarified** (Section 5 note): with a configured denomination, money-op traffic always carries the denomination — the partner's `(session_id, account_id, currency)` cross-check MUST accept the configured denomination of the launch currency's base.
+
+### Idempotency
+
+- **Dedup keying made explicit**: idempotent-replay dedup MUST be keyed on `transaction_uuid` alone, never on a composite with body fields (a legitimate retry may carry a value-identical but differently-denominated amount representation after a re-configuration).
+
+---
+
 ## v1.1.0 — 2026-06-07
 
 Backwards-compatible MINOR release: `token`-based authentication and unified launch.
