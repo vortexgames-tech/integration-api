@@ -1,7 +1,7 @@
 # Vortex Direct API — Public Specification
 
-**Version**: `1.1.0`
-**Last updated**: 2026-06-07
+**Version**: `1.2.0` (unreleased Free Bets draft)
+**Last updated**: 2026-12-03
 **Audience**: backend engineering teams on the operator/wallet side integrating with the Vortex Direct API.
 **Changelog**: see [`CHANGELOG.md`](./CHANGELOG.md) for version history.
 
@@ -58,13 +58,13 @@ Key concepts:
 
 - **Mutual HMAC**: every request (in both directions) carries an `X-REQUEST-SIGN` header with `hex(HMAC-SHA256(rawBody, shared_secret))`. Responses are also signed. See Section 2.
 - **Dual UUID**: `request_uuid` is the per-HTTP-attempt correlation id (regenerated on retry); `transaction_uuid` is the per-money-movement idempotency key (sticky across retries). See Section 5.
-- **Decimal-string amounts**: all wire amounts are JSON strings with explicit decimal point in major units, e.g. `"100.00"` (USD/EUR), `"100"` (JPY), `"1.500"` (BHD). The number of fractional digits is **fixed by the currency's ISO-4217 minor-unit exponent** — see "Currency precision" below. The receiver maps to internal minor units via that exponent.
+- **Decimal-string amounts**: wallet amounts and campaign stakes use decimal strings at the currency's wire scale, e.g. `"100.00"` (USD/EUR), `"100"` (JPY), `"1.500"` (BHD). See [Currency precision](#currency-precision-must-read--money-corruption-risk). Free Bets reports identify internal minor-unit amounts with the `_minor` suffix.
 - **Retry taxonomy**: every error response carries `meta.retry_class ∈ {KNOWN_ERROR, UNKNOWN_ERROR, TIMEOUT}` driving the caller's retry decision.
-- **One handler, two modes**: the single `/v2/provider.Round/Transaction` endpoint accepts EXACTLY ONE of `{bet}` (debit only) or `{win}` (credit only) per call. The partner implements one handler that branches on which field is present. Atomic `{bet, win}` is **not supported** — bet and win MUST arrive as separate HTTP calls, linked by `win.reference_transaction_uuid === bet.transaction_uuid`.
+- **One transaction handler** accepts exactly one of `bet` (debit) or `win` (credit) per call. A paid win links to its debit through `win.reference_transaction_uuid`. A free-round win is a standalone credit with `free_bet` on the same endpoint. See [Free-round win](#free-round-win).
 
 ### Currency precision (MUST read — money-corruption risk)
 
-Every wire amount (`bet.amount`, `win.amount`, `balance`) is a decimal string whose **fraction length is exactly the ISO-4217 minor-unit exponent of `currency`**. The partner MUST decode/encode using the same exponent. Decoding with the wrong exponent silently mis-scales money by 10×/100× and is the single highest-severity integration bug after idempotency.
+Wallet amounts (`bet.amount`, `win.amount`, `balance` and `free_bet.stake`) are decimal strings at the wire scale of `currency`. For ISO-4217 currencies, the partner MUST decode and encode using the corresponding minor-unit exponent. Use the agreed wire scale for any operator-specific denomination.
 
 | ISO-4217 minor units | Fraction digits | Wire example | Examples (non-exhaustive) |
 |---|---|---|---|
@@ -79,7 +79,7 @@ Every wire amount (`bet.amount`, `win.amount`, `balance`) is a decimal string wh
 1. **Use the ISO-4217 table as the source of truth**, not a hardcoded short list. A partner wallet that knows only the common 2-decimal currencies and falls back to "2" for everything will under-credit every 3-decimal player by 10× and over-/under-scale every 0-decimal player by 100×. Maintain the full ISO-4217 minor-unit map (it is small and stable — the official list rarely changes).
 2. **A currency you do not have a precision for MUST be hard-rejected** with `CURRENCY_NOT_ALLOWED` (Section 4), never silently defaulted to 2. Silent default is money corruption; an explicit reject is a safe, observable failure. Vortex applies this rule symmetrically — an unknown `currency` is rejected with `CURRENCY_NOT_ALLOWED` before any amount is parsed.
 3. **Round-trip identity**: `decode(encode(minorUnits, currency), currency) === minorUnits` for every currency you accept. Test this per currency before going live.
-4. Vortex emits canonical form: fraction padded to exactly the currency's exponent (`"100.00"`, never `"100"` for USD; `"100"`, never `"100.0"` for JPY). Partners SHOULD emit canonical form too. Vortex accepts any `^[0-9]+(\.[0-9]+)?$` form on input, but fraction digits **beyond** the currency's exponent are **truncated toward zero (NOT rounded)** — e.g. `"1.999"` for EUR is read as `1.99`, not `2.00`. Emitting canonical form avoids both the truncation-vs-rounding ambiguity and HMAC-byte mismatches.
+4. Vortex emits canonical amounts padded to the currency's exponent (`"100.00"` for USD, `"100"` for JPY). Partners SHOULD use the same form. The ordinary decimal parser truncates excess fractional digits toward zero. `FreeBets/CreateCampaign.total_bet` requires an exact stake from `GetBetLevels` and rejects excess nonzero fractional digits.
 
 ---
 
@@ -106,15 +106,17 @@ Base URLs, `partner_id`, and `api_secret` are issued out-of-band by the Vortex i
 
 ## Section 2 — Authentication
 
-All requests in both directions are authenticated with HMAC-SHA256 over the **raw request body bytes**, keyed by the shared API secret. The hex digest is sent in the `X-REQUEST-SIGN` HTTP header. **Both requests and responses MUST be signed** — Vortex signs every response (success and error envelopes alike) and verifies every response received from a partner. A missing or mismatched `X-REQUEST-SIGN` on a partner response is rejected with `INVALID_SIGNATURE` (KNOWN_ERROR) — there is no opt-out, and signing is a launch-blocker, not a future requirement.
+Sign requests and responses with HMAC-SHA256 over the **raw body bytes**, keyed by the shared API secret. Send the hex digest in `X-REQUEST-SIGN`. Vortex signs successful responses and errors after partner authentication. See the pre-authentication exceptions below. Vortex verifies partner wallet responses and rejects missing or mismatched signatures with `INVALID_SIGNATURE` (KNOWN_ERROR).
 
-**Required headers on every call**:
+**Request headers**
 
 ```
 X-REQUEST-SIGN: <hex HMAC-SHA256(rawBody, shared_api_secret)>
 X-Vortex-Version: 1.0.0
 Content-Type: application/json
 ```
+
+`X-Vortex-Version` is optional on inbound calls to Vortex. Omission selects the current wire version, `1.0.0`.
 
 **Byte-preservation rule** (inline MUST):
 
@@ -153,7 +155,7 @@ If your client produces a different digest:
 
 **Nonce / replay protection**: Vortex deduplicates inbound `request_uuid` values within a 5-minute window. A replayed `request_uuid` within the window yields `INVALID_NONCE` (HTTP 401). Partners SHOULD implement equivalent dedup on inbound calls from us.
 
-**Auth-stage error responses are UNSIGNED.** When an inbound call fails HMAC verification, nonce dedup, or partner-not-found lookup (`INVALID_SIGNATURE`, `INVALID_NONCE` — both HTTP 401), the error envelope is returned WITHOUT an `X-REQUEST-SIGN` header. The signing key is not yet established at that stage (the request didn't authenticate), so signing would be meaningless. All POST-auth responses — success and business-error envelopes alike — are signed. Partners verifying response signatures MUST treat absent `X-REQUEST-SIGN` as expected on 401 auth-stage responses and as a mismatch error on every other response.
+**Pre-authentication errors from Vortex can be unsigned.** These include HTTP 401 `INVALID_SIGNATURE` or `INVALID_NONCE` and HTTP 400 `WRONG_PARAMETERS` for a missing signature or partner ID or an unsupported wire version. Treat these as request failures. Verify the signature on successful responses and on business errors returned after authentication.
 
 ---
 
@@ -167,6 +169,12 @@ The contract is two-directional. Endpoints starting with `/v2/operator.*` are ex
 | `/v2/operator.Launcher/Demo` | partner → Vortex | POST | Create demo (play-money) session — test-flagged partners only |
 | `/v2/operator.Catalog/List` | partner → Vortex | POST | Get available games (for partner catalog UI) |
 | `/v2/operator.Round/Details` | partner → Vortex | POST | Get round outcome (player dispute resolution / regulatory bet-history) |
+| `/v2/operator.FreeBets/GetBetLevels` | partner → Vortex | POST | Get available free stakes for a game and currency |
+| `/v2/operator.FreeBets/CreateCampaign` | partner → Vortex | POST | Issue free rounds to selected players |
+| `/v2/operator.FreeBets/GetCampaign` | partner → Vortex | POST | Read campaign and player grant status |
+| `/v2/operator.FreeBets/CancelCampaign` | partner → Vortex | POST | Cancel the campaign or selected player grants |
+| `/v2/operator.FreeBets/GetReport` | partner → Vortex | POST | Get a paginated campaign-grant report in JSON or CSV |
+| `/v2/operator.FreeBets/GetReportRounds` | partner → Vortex | POST | Get a paginated list of rounds for one grant |
 | `/v2/provider.Player/Balance` | Vortex → partner | POST | Read player balance / authenticate by `token` (primary credential; `session_id` is a technical correlation id) |
 | `/v2/provider.Round/Transaction` | Vortex → partner | POST | Bet only OR win only (one per call; atomic bet+win is not supported) |
 | `/v2/provider.Round/Rollback` | Vortex → partner | POST | Refund a previously processed bet |
@@ -226,11 +234,13 @@ Response:
 ```json
 {
   "games": [
-    {"game_id": "cricket_crash", "name": "Cricket Crash", "currency_codes": ["EUR", "USD"], "min_bet": "0.10", "max_bet": "500.00"}
+    {"game_id": "cricket_crash", "name": "Cricket Crash", "currency_codes": ["EUR", "USD"], "min_bet": "0.10", "max_bet": "500.00", "freebet_support": false}
   ]
 }
 ```
 `min_bet` / `max_bet` are decimal strings, matching wire convention everywhere else. **Limits are quoted in the game's primary currency** (the first entry in `currency_codes`); partners are responsible for converting to other currencies if displayed in a multi-currency UI.
+
+`freebet_support` is an optional boolean for Free Bets campaign support on this partner and game. It can be `false` when the feature is disabled or the game is ineligible. Missing support information gives no eligibility guarantee. Call `GetBetLevels` for the intended currency before selecting a stake.
 
 #### `POST /v2/operator.Round/Details`
 Given `{request_uuid, partner_id, account_id, round_id}` returns round outcome with **plural transaction arrays** (a round may contain N transactions historically).
@@ -263,6 +273,98 @@ Plural naming makes the distinction explicit vs the singular `bet`/`win` on `/Ro
 
 For not-yet-finished rounds the `duration_ms` field is computed against the current time and `finished_at` is omitted. For non-crash games `crash_point` is omitted. If the round exists but has zero bets yet, both transaction arrays are returned empty — not an error.
 
+For a free round, `bet_transactions` has no debit entry. After a positive free win settles, the corresponding entry in `win_transactions` includes [`free_bet`](#freebetreference) and omits `reference_transaction_uuid`. A zero-win free round or a pending free credit has no completed win entry. Use the wallet's callback `round_id` to look up its outcome.
+
+#### Free Bets campaign API
+
+Vortex exposes these methods to Native v2 partners who issue and manage their own campaigns. For grants issued through Vortex Backoffice or CSV, the partner wallet implements the [free-round win](#free-round-win) contract. The operator does not need to call these campaign methods for that flow.
+
+Every request includes `partner_id` (nonempty string, up to 64 characters) and a fresh `request_uuid` (nonempty string, up to 128 characters). Use the existing Section 2 HMAC signing and response verification. The examples below add fields to this common request envelope. Successful calls return HTTP 200.
+
+Campaign methods are available for sandbox testing during this rollout. Confirm production availability and operator activation with Vortex before use. Use games and currencies allowed for that operator. The current campaign path covers eligible Pushers. Dragon Pusher campaigns require a test partner or the game in Test Mode. Wallet support is required before activation.
+
+##### `POST /v2/operator.FreeBets/GetBetLevels`
+
+Request fields are `game_id` and `currency`, both strings. The response echoes both and returns `bet_levels` as decimal strings at the wire currency scale.
+
+```json
+{
+  "game_id": "candy_pusher",
+  "currency": "EUR",
+  "bet_levels": ["0.50", "1.00"]
+}
+```
+
+##### `POST /v2/operator.FreeBets/CreateCampaign`
+
+Example request using illustrative UTC dates and a three-round grant.
+
+```json
+{
+  "request_uuid": "26b110d9-6bf8-4f20-a367-d3ee3a12cfca",
+  "partner_id": "vortex-direct-001",
+  "bonus_code": "welcome-3-202701",
+  "name": "Three free drops",
+  "rounds": 3,
+  "start_date": "2027-01-12T10:00:00Z",
+  "end_date": "2027-01-19T10:00:00Z",
+  "validity_days": 2,
+  "games": [
+    {"game_id": "candy_pusher", "currency": "EUR", "total_bet": "0.50"},
+    {"game_id": "zeus_pusher", "currency": "EUR", "total_bet": "0.50"}
+  ],
+  "players": [
+    {"external_player_id": "player-abc-123", "currency": "EUR"},
+    {"external_player_id": "player-def-456", "currency": "USD"}
+  ]
+}
+```
+
+| Field | Rule |
+|---|---|
+| `bonus_code`, `name` | Required nonempty strings, up to 255 characters each. `bonus_code` identifies the campaign within the operator. |
+| `rounds` | Required positive integer. Each accepted player and currency shares this count across the campaign's eligible games in that currency. |
+| `start_date`, `end_date` | Required UTC timestamps ending in `Z`. The start must be in the future and the end must follow it. Maximum campaign duration is configured per operator and defaults to 30 days. |
+| `validity_days` | Optional integer from 1 to 30. The player must accept before the campaign ends. If provided, play expires this many days after acceptance and can extend beyond `end_date`. If omitted, play expires at `end_date`. |
+| `games` | Required array of 1 to 250 unique game and currency pairs. Set each `total_bet` to a decimal-string stake from `GetBetLevels` for that pair. Excess nonzero fractional digits for the currency are rejected. |
+| `players` | Required array of 1 to 1,000 entries with `external_player_id` and `currency`. The external ID is the player's `account_id` in the operator wallet. A player currency needs a matching game entry. |
+
+The response returns `bonus_code`, `accepted` and `rejected`. Accepted entries contain `external_player_id` and `currency`. Rejected entries add `reason`. Process both arrays even on HTTP 200. To retry creation, keep the original `bonus_code` and send a new signed `request_uuid`. An existing code returns the existing campaign result and keeps the original terms.
+
+```json
+{
+  "bonus_code": "welcome-3-202701",
+  "accepted": [{"external_player_id": "player-abc-123", "currency": "EUR"}],
+  "rejected": [{"external_player_id": "player-def-456", "currency": "USD", "reason": "CURRENCY_NOT_INCLUDED"}]
+}
+```
+
+##### `POST /v2/operator.FreeBets/GetCampaign`
+
+Send `bonus_code`. The response includes `bonus_code`, `name`, `status`, `starts_at`, `ends_at`, `validity_days` and `players`. `validity_days` is null if it was omitted during creation. Campaign status is `scheduled`, `active`, `ended` or `cancelled`. A campaign can stay `active` after `ends_at` while an active player grant remains.
+
+Each player entry includes `external_player_id`, `currency`, `status`, `rounds_awarded`, `rounds_played` and `expires_at`. An issued grant is reported as `pending`. `expires_at` can be null before acceptance.
+
+##### `POST /v2/operator.FreeBets/CancelCampaign`
+
+Send `bonus_code` and optionally `players` with 1 to 1,000 `external_player_id` and `currency` pairs. Omit `players` to cancel the campaign and its remaining pending or active grants. Include it to cancel only the specified grants. Cancellation prevents new free rounds on those grants. Previously accepted rounds can still settle.
+
+The response includes `bonus_code`, `cancelled_at` and `cancelled`. `cancelled_at` is the full campaign's cancellation time and can be null after selective cancellation. `cancelled` lists cancelled player and currency pairs for the campaign, including earlier cancellations.
+
+##### `POST /v2/operator.FreeBets/GetReport`
+
+Send ISO-8601 `from` and `to` timestamps covering up to three calendar months. This filters campaign creation time from `from` inclusive to `to` exclusive. Optional filters are `bonus_code`, `external_player_id`, `game_id`, `status` and `before_id`. Use `status: "pending"` for an issued grant. `format` defaults to `json`.
+
+JSON returns `{items, next_before_id}` with up to 100 grants per page. Each item contains `grant_id`, `bonus_code`, `external_player_id`, `currency`, `status`, `rounds_awarded`, `rounds_played`, `bets` (pairs of `game_id` and `stake_minor`), `win_minor`, `first_played_at` and `valid_until`. `win_minor` is the amount settled so far. `first_played_at` is null before the first round. `format: "csv"` returns a signed JSON object `{csv, next_before_id}` with the CSV in a string. Use the JSON result to obtain `grant_id` for the round report.
+
+##### `POST /v2/operator.FreeBets/GetReportRounds`
+
+Send the numeric `grant_id` from `GetReport` and an optional `before_id`. The response is `{rounds, next_before_id}` with up to 100 rounds per page. Each round includes `round_id`, `ordinal`, `game_id`, `stake_minor`, `win_minor` and `status`. The report can include a zero result or an unsettled round. A calculated round amount alone does not confirm a wallet credit.
+
+Both reports return monetary amounts as strings in internal minor units. Use the currency on the grant and its configured accounting precision when displaying them. In wallet callbacks and bet levels, amounts are decimal strings in wire units. Continue paging with the same method and filters, putting its `next_before_id` in the next request's `before_id`. A null cursor ends the list.
+
+The round report returns the internal `round_id`. For reconciliation, match `grant_id` and `ordinal` to `free_bet.grantId` and `free_bet.roundIndex` on the wallet callback.
+
 ### 3.2 Vortex → partner (partner implements these)
 
 These are the endpoints the partner MUST implement on their wallet.
@@ -287,9 +389,9 @@ Response: `BalanceResponse` — `{"balance": "1500.00"}`.
 
 #### `POST /v2/provider.Round/Transaction`
 
-A single endpoint with **two modes**, distinguished by which of `bet` / `win` is present in the body. The envelope is identical across modes; only the `finished` flag and the bet/win sub-object differ. **Exactly one** of `bet` or `win` MUST be present per call — atomic `{bet, win}` is **not supported**; sending both is rejected with `WRONG_PARAMETERS`.
+A single endpoint accepts exactly one of `bet` or `win` per call. Sending both is rejected with `WRONG_PARAMETERS`. A free-round win uses the common envelope with the additional root `free_bet` object.
 
-Common envelope (sent on every call):
+Common fields (sent on every call). Add the relevant transaction object below. Use `finished: false` for a debit and `finished: true` for a credit.
 ```json
 {
   "request_uuid": "<uuid>",
@@ -300,30 +402,71 @@ Common envelope (sent on every call):
   "currency":     "EUR",
   "game_id":      "cricket_crash",
   "round_id":     "round-12345",
-  "finished":     true | false
-  // exactly one of {bet} or {win} — see below
+  "finished":     false
 }
 ```
 
 > **Why `token`, `account_id` AND `session_id` (and `currency`) on every call?** `token` is the **primary auth credential** (as of v1.1.0) — the partner authenticates it and binds it to `session_id` on first contact; `session_id` is the technical correlation id for the active session; `account_id` is the player on the partner side; `currency` is the active account currency. They are sent together so the partner can authenticate the `token` AND cross-check that the `session_id`/`account_id`/`currency` match its records — defense-in-depth against a stolen/replayed session being misused on the wrong account, or a money-movement arriving in the wrong currency. The partner SHOULD reject a request whose `token` is invalid (`INVALID_TOKEN` / `EXPIRED_TOKEN`) or whose `(session_id, account_id, currency)` triple does not match its records (`SESSION_NOT_FOUND` / `USER_NOT_FOUND` / `CURRENCY_NOT_ALLOWED` as appropriate).
 
-**Bet** (debit only — round start, `finished: false`):
+**Bet fragment** (round start, `finished: false`):
 ```json
-"bet": {"transaction_uuid": "bet-tx-uuid-001", "amount": "100.00"}
-```
-
-**Win** (credit only — round close, `finished: true`):
-```json
-"win": {
-  "transaction_uuid":           "win-tx-uuid-002",
-  "reference_transaction_uuid": "bet-tx-uuid-001",
-  "amount":                     "250.00"
+{
+  "bet": {"transaction_uuid": "bet-tx-uuid-001", "amount": "100.00"}
 }
 ```
 
-The win envelope's `reference_transaction_uuid` MUST equal the `bet.transaction_uuid` of the originating debit. This is how Vortex links the credit back to its bet across the two separate HTTP calls — the partner SHOULD reject a `win` whose `reference_transaction_uuid` does not match a previously-accepted bet on the same `(account_id, round_id)`.
+**Paid win fragment** (round close, `finished: true`):
+```json
+{
+  "win": {
+    "transaction_uuid": "win-tx-uuid-002",
+    "reference_transaction_uuid": "bet-tx-uuid-001",
+    "amount": "250.00"
+  }
+}
+```
 
-Response: `TransactionResponse` — mirrors the request shape; only the field for the transaction actually processed (`bet` or `win`) is returned. See Section 5.
+For a paid win, `reference_transaction_uuid` MUST equal the `bet.transaction_uuid` of the originating debit. The partner SHOULD reject a paid `win` whose reference does not match a previously accepted bet on the same `(account_id, round_id)`.
+
+##### Free-round win
+
+The signed `POST /v2/provider.Round/Transaction` credits a positive free win for an enabled Native v2 operator. The request has `finished: true`, `win` and root `free_bet`. Both `bet` and `win.reference_transaction_uuid` are omitted.
+
+```json
+{
+  "request_uuid": "195ed98c-ee32-4bd6-bbec-f2d42f9a8d77",
+  "partner_id": "vortex-direct-001",
+  "account_id": "player-abc-123",
+  "session_id": "sess-xyz-789",
+  "token": "<operator-issued session token>",
+  "currency": "EUR",
+  "game_id": "candy_pusher",
+  "round_id": "b12345",
+  "finished": true,
+  "win": {"transaction_uuid": "free-win-uuid-002", "amount": "0.30"},
+  "free_bet": {
+    "grantId": 12,
+    "roundIndex": 3,
+    "stake": "0.50",
+    "bonus_code": "welcome-3-202701",
+    "external_player_id": "player-abc-123"
+  }
+}
+```
+
+`free_bet.stake` is the positive stake used to calculate the outcome. It uses the same currency scale as `win.amount` and is never debited. `bonus_code` and `external_player_id` are present for campaign wins. Accept them as optional fields so earlier free grants remain compatible. A Backoffice grant can carry a Vortex-generated `bonus_code`. See [FreeBetReference](#freebetreference).
+
+Vortex submits a credit for each positive settled round. A zero-win round produces no wallet transaction. Free rounds have no wallet debit or rollback. A grant expiry or cancellation leaves previously accepted winnings payable.
+
+Authenticate the request as usual and credit the stated wallet and currency. A free win settles its own wallet round. Treat `round_id` as an opaque string that can use the `b<id>` form. Return the normal signed `TransactionResponse` with `balance` and the `win` entry containing the wallet ledger `id` and echoed `transaction_uuid`.
+
+Use `win.transaction_uuid` for durable idempotency. A replay must match the wallet, currency, game, wallet round, amount and the original `grantId`, `roundIndex` and `stake`. Return the original success for a matching replay. Reject changed financial fields or a paid/free collision. Each HTTP attempt has a fresh `request_uuid`. A retry can carry a refreshed `token` and `session_id`.
+
+For an accepted held round with a calculated win and an expired wallet session, Vortex can keep the credit pending and send the same signed Win flow after the player launches that game with a fresh session. The wallet's session authentication still applies.
+
+Accept `free_bet` only on a positive standalone Win. A paid Win requires its original debit reference.
+
+**Transaction response.** Return the standard `TransactionResponse` with the entry for the processed transaction. See Section 5.
 
 Retry policy:
 - `{bet}` — **single attempt, no retry** (we never double-debit).
@@ -388,7 +531,7 @@ Every error response (HTTP 4xx or 5xx) follows the shape:
 | `GAME_NOT_AVAILABLE_IN_COUNTRY` | 400 | KNOWN_ERROR | false | Geo-restriction: player's country is not in the game's allowed list. |
 | `CURRENCY_NOT_ALLOWED` | 400 | KNOWN_ERROR | false | `currency` is not supported by this game/partner combination. |
 | `ROUND_ALREADY_CLOSED` | 409 | KNOWN_ERROR | false | Operating on a round whose state forbids the requested transition. |
-| `TRANSACTION_NOT_FOUND` | 404 | KNOWN_ERROR | false | `reference_transaction_uuid` (rollback / win) points to no known bet. |
+| `TRANSACTION_NOT_FOUND` | 404 | KNOWN_ERROR | false | `reference_transaction_uuid` on a rollback or paid win points to no known bet. |
 | `DUPLICATE_TRANSACTION` | 409 | KNOWN_ERROR | false | A retried `transaction_uuid` whose original result the partner cannot replay. **Terminal on the Vortex side** — a 409 on a legitimate retry strands the player payout (Vortex cannot auto-recover). Partners MUST instead return the original success (HTTP 200 echo) — see "Idempotent replay" below. |
 | `TRANSACTION_ALREADY_REFUNDED` | 409 | KNOWN_ERROR | false | Returned by the partner on `/Round/Rollback` for a `reference_transaction_uuid` that has already been rolled back. Vortex treats this as a successful idempotent replay (no-op) — see "Considered-successful on idempotent replay" below. |
 | `INVALID_SIGNATURE` | 401 | KNOWN_ERROR | false | `X-REQUEST-SIGN` did not match HMAC of raw body. |
@@ -428,7 +571,7 @@ Partners SHOULD return this code on `/Round/Rollback` when the `reference_transa
 
 Field types use the convention `field: type [required|optional] // description`. Decimal regex: `^[0-9]+(\.[0-9]+)?$` (no exponent, no thousands separator, no leading sign). The regex only constrains *syntax* — the **fraction length is governed by the currency's ISO-4217 exponent**, see Section 1 → "Currency precision". The regex passing does NOT mean the scale is correct.
 
-> **`request_uuid` validation regimes.** Vortex emits a strict RFC 4122 UUID for every outbound `request_uuid` on `provider.*` calls. All inbound `operator.*` endpoints (`Launcher/*`, `Catalog/List`, `Round/Details`) accept an opaque ≤128-character string for `request_uuid` so partners with non-UUID correlation-id conventions can integrate. Partners SHOULD emit RFC 4122 UUIDs everywhere — it is the only form that round-trips without ambiguity.
+> **`request_uuid` validation.** Vortex emits a strict RFC 4122 UUID for outbound `provider.*` calls. Inbound `operator.*` endpoints, including `FreeBets/*`, accept an opaque string of up to 128 characters. Partners SHOULD emit RFC 4122 UUIDs for HTTP correlation.
 
 > **`transaction_uuid` / `reference_transaction_uuid`.** These are opaque strings, not enforced UUIDs. Any partner-stable identifier scheme works (e.g. `"bet-tx-uuid-001"` or a database row id). Stickiness across retries is the invariant — see Section 4 → "Idempotent replay on duplicate `transaction_uuid`".
 
@@ -447,6 +590,7 @@ TransactionEnvelope:
   finished:       boolean  [required] // true when this call closes the round
   bet:            BetTransaction  [optional] // present for {bet} only
   win:            WinTransaction  [optional] // present for {win} only
+  free_bet:       FreeBetReference [optional] // present on positive free-round wins
   // class-level invariant: EXACTLY ONE of (bet, win) MUST be present (XOR — never both, never neither)
 ```
 
@@ -463,8 +607,19 @@ BetTransaction:
 ```
 WinTransaction:
   transaction_uuid:           string  [required] // idempotency key for the win
-  reference_transaction_uuid: string  [required] // linkage to originating bet
+  reference_transaction_uuid: string  [required for a paid win, absent for a free win]
   amount:                     string  [required, matches decimal regex]
+```
+
+### `FreeBetReference`
+
+```
+FreeBetReference:
+  grantId:            integer [required, 1–2147483647] // Vortex grant ID
+  roundIndex:         integer [required, 1–2147483647] // one-based round index within the grant
+  stake:              string  [required, positive decimal] // free stake in the wallet's currency scale
+  bonus_code:         string  [optional, up to 255 characters] // campaign identifier
+  external_player_id: string  [optional, up to 255 characters] // player ID on the operator side
 ```
 
 ### `RollbackEnvelope` (request body for `POST /v2/provider.Round/Rollback`)
@@ -560,7 +715,7 @@ Vortex applies a rate limit of **≈50 requests/s short window (1 s bucket)** to
 
 ### Idempotency window
 
-Partners MUST retain the `transaction_uuid` dedup record (the originating request's response body) for **at least 25 hours** so that any Vortex retry within that window receives the original response (HTTP 200 with the same `TransactionResponse` body). The 25 h floor covers the chargeback dispute window. After the window the partner MAY release the dedup slot. See "Idempotent replay on duplicate `transaction_uuid`" above for the contract.
+Partners MUST retain the `transaction_uuid` dedup record and original response for **at least 25 hours** for the standard retry window. A free win can be retried after a later player launch with the same `win.transaction_uuid`. Keep posted free-win identifiers and their original responses in durable storage beyond the standard retry window so a delayed replay cannot credit the wallet twice.
 
 **Durability requirement (critical — read carefully):**
 
@@ -575,7 +730,7 @@ Recommended implementation: persist the dedup record (request `transaction_uuid`
 
 ### `X-Vortex-Version` header
 
-Every request and response carries `X-Vortex-Version: <major>.<minor>.<patch>`. The current **wire** version is `1.0.0`, and the v1.1.0 changes do **not** bump it: the `token` field added in v1.1.0 is additive and backwards-compatible, and the wire header is deliberately kept at `1.0.0` so partners validating the header against their supported set (below) are not broken by an unexpected `1.1.0`. The `1.1.0` in this document's header is the **document revision**, a separate axis from the wire-protocol version.
+The current **wire** version is `1.0.0` in `X-Vortex-Version`. The v1.1.0 token update and the v1.2.0 Free Bets additions use the same wire header. The version at the top of the specification is the document revision.
 
 Semantic rules (SemVer-aligned):
 
@@ -607,5 +762,4 @@ Vortex® and the Vortex Games logo are trademarks of Vortex Games. All other tra
 
 ---
 
-*Vortex Direct API Specification — v1.0.0 — © Vortex Games. All rights reserved.*
-
+*Vortex Direct API Specification — © Vortex Games. All rights reserved.*
