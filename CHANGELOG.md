@@ -12,6 +12,14 @@ The spec follows [Semantic Versioning](https://semver.org/):
 
 ---
 
+## v1.2.0 — unreleased Free Bets draft
+
+- Support standalone free wins on the existing signed `POST /v2/provider.Round/Transaction`. The `free_bet` object identifies the grant, round and stake and can include `bonus_code` and `external_player_id` for a campaign. The paid win debit reference stays required.
+- Credit positive free wins per round using the existing durable idempotency and currency scaling rules. Explain deferred settlement with a fresh session. Free rounds have no debit or rollback, and a zero-win free round has no wallet transaction.
+- Add `freebet_support` to `Catalog/List` and free-win metadata to `Round/Details`.
+- Add six optional partner-to-Vortex `/v2/operator.FreeBets/*` endpoints for stake levels, campaign creation, inspection, cancellation and reports.
+- Keep the existing wallet URLs, HMAC, nonce handling and `X-Vortex-Version: 1.0.0` header.
+
 ## v1.1.0 — 2026-06-07
 
 Backwards-compatible MINOR release: `token`-based authentication and unified launch.
